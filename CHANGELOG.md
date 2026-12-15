@@ -15,6 +15,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   preserving record numbers when converting to another format.
 - Normalized meta header is always `[type, station, logger, serial, os, program, signature, table]`
   (TOB2/TOB3 creation time moved to the per-file `created` entry, table taken from the TOB3 table row).
+- writer now uses numpy for speed up
 
 ### Fixed
 - Writers resolve header values explicit argument > source meta > format default; defaults no longer
