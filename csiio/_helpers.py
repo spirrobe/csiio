@@ -2,6 +2,7 @@ import logging
 import os
 import struct
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -18,16 +19,6 @@ BASEDATE = pd.Timestamp(
     hour=0,
     second=0,
     microsecond=0,
-)
-
-_DEFAULT_HEADER_VALUES = (
-    "TOA5",
-    "converted",
-    "converted",
-    "converted",
-    "converted",
-    "converted",
-    "converted",
 )
 
 
@@ -106,25 +97,30 @@ def read_csi_formats(csformat):
 
 
 def meta2binary_csiformats(meta, columns=None):
-    if meta[0][0] not in ["TOB1", "TOB3"]:
+    """Field name -> binary type from normalized TOB1/TOB3 meta (row 4); untyped fields are omitted."""
+    if not meta or not meta[0] or meta[0][0] not in ("TOB1", "TOB3") or len(meta) < 5:
         return None
-    else:
-        # pre-defined binary formats for TOB1/TOB3 but we added the TIMESTAMP directly.
-        if ["ULONG", "ULONG", "ULONG"] == meta[-1][1:3]:
-            if columns is None:
-                return meta[-1]
-        else:
-            return {
-                col: meta[-1][colno]
-                for colno, col in enumerate(meta[1])
-                if col in columns and meta[-1][colno]
-            }
+    return {
+        name: fmt
+        for name, fmt in zip(meta[1], meta[4], strict=False)
+        if fmt and (columns is None or name in columns)
+    }
 
 
 def _split_name_and_unit(label):
-    if label.endswith(")") and "(" in label:
-        name, unit = label.rsplit("(", 1)
-        return name.strip(), unit.strip(") ")
+    """Split ``"name (unit)"``; units may contain parentheses, e.g. ``"x (mV / (W / m2))"``."""
+    if not label.endswith(")"):
+        return label, ""
+    depth = 0
+    for pos in range(len(label) - 1, -1, -1):
+        if label[pos] == ")":
+            depth += 1
+        elif label[pos] == "(":
+            depth -= 1
+            if depth == 0:
+                if pos == 0:
+                    return label, ""
+                return label[:pos].strip(), label[pos + 1 : -1].strip()
     return label, ""
 
 
@@ -202,7 +198,8 @@ def _prepare_output_for_existing(
             ).read_csi_files(output_file, quiet=quiet)
             _emit(
                 f"Merging {len(dataframe)} rows and {len(dataframe.columns)} columns with existing "
-                f"CSI file {output_file} containing {len(existing)} rows and {len(existing.columns)} columns",
+                f"CSI file {output_file} containing {len(existing)} rows and {len(existing.columns)} columns. "
+                f"Record numbers will be updated if present.",
                 quiet=quiet,
             )
             return _merge_dataframes(
@@ -213,7 +210,8 @@ def _prepare_output_for_existing(
             existing = pd.read_csv(output_file, parse_dates=["TIMESTAMP"], index_col="TIMESTAMP")
             _emit(
                 f"Merging {len(dataframe)} rows and {len(dataframe.columns)} columns with existing "
-                f"CSV file {output_file} containing {len(existing)} rows and {len(existing.columns)} columns",
+                f"CSV file {output_file} containing {len(existing)} rows and {len(existing.columns)} columns. "
+                f"Record numbers will be updated if present.",
                 quiet=quiet,
             )
             return _merge_dataframes(
@@ -252,25 +250,54 @@ def _timestamped_output_path(output_file, start_ts, end_ts):
     return f"{stem}_{start_str}_{end_str}{ext}"
 
 
-def _resolve_meta_header_value(meta, row_index, col_index, current_value):
-    if meta and len(meta) > row_index and len(meta[row_index]) > col_index:
-        meta_value = meta[row_index][col_index]
-        if meta_value not in (None, "") and current_value == _DEFAULT_HEADER_VALUES[col_index]:
+# positions in the normalized header row (CSI TOA5/TOB1 layout):
+# [filetype, station, logger, serial, os, program, signature, table]
+_HEADER_FIELD_INDEX = {
+    "station": 1,
+    "logger": 2,
+    "serial": 3,
+    "osversion": 4,
+    "program": 5,
+    "signature": 6,
+    "table": 7,
+}
+
+
+def _resolve_meta_header_value(meta, field, value):
+    """Return ``value`` if given explicitly (not None), else the meta header value, else None."""
+    if value is not None:
+        return value
+    col_index = _HEADER_FIELD_INDEX[field]
+    if meta and len(meta) > 0 and len(meta[0]) > col_index:
+        meta_value = meta[0][col_index]
+        if meta_value not in (None, ""):
             return meta_value
-    return current_value
+    return None
 
 
-def _resolve_meta_process_values(meta, current_value, field_count):
-    if current_value != "Smp":
-        return [current_value] * field_count
+def _resolve_meta_header(meta, defaults, **explicit):
+    """Resolve all header fields: explicit argument > meta header > writer default."""
+    resolved = {}
+    for field in _HEADER_FIELD_INDEX:
+        value = _resolve_meta_header_value(meta, field, explicit.get(field))
+        resolved[field] = str(value if value is not None else defaults[field])
+    return resolved
 
-    if meta and len(meta) > 3:
-        process_values = [value if value not in (None, "") else current_value for value in meta[3]]
-        if len(process_values) < field_count:
-            process_values.extend([current_value] * (field_count - len(process_values)))
-        return process_values[:field_count]
 
-    return [current_value] * field_count
+def _with_cpu_prefix(program):
+    return program if program.startswith("CPU:") else f"CPU:{program}"
+
+
+def _resolve_meta_field_values(meta, row_index, names, default):
+    """Look up per-field meta values (e.g. processing) by field name."""
+    lookup = {}
+    if meta and len(meta) > max(1, row_index):
+        lookup = {
+            name: value
+            for name, value in zip(meta[1], meta[row_index], strict=False)
+            if value not in (None, "")
+        }
+    return [lookup.get(name, default) for name in names]
 
 
 def _iter_split_chunks(dataframe, split_window, closed="left", label="left", quiet=True):
@@ -354,6 +381,72 @@ def _infer_struct_format(series, tob3=False):
         return f"ASCII({max(1, max_length)})"
 
     return "IEEE4B" if tob3 else "IEEE4"
+
+
+_STRUCT_TO_NUMPY = {
+    "f": "f4",
+    "d": "f8",
+    "h": "i2",
+    "H": "u2",
+    "i": "i4",
+    "I": "u4",
+    "l": "i4",
+    "L": "u4",
+    "?": "?",
+}
+
+
+def _numpy_dtype_for_struct(fmt):
+    """numpy dtype with the same byte layout as ``struct.pack(fmt, ...)``, or None."""
+    order, code = ("=", fmt) if fmt[:1] not in "<>=!@" else (fmt[0], fmt[1:])
+    order = {"!": ">", "@": "="}.get(order, order)
+    if code.endswith("s") and code[:-1].isdigit():
+        return np.dtype(f"S{int(code[:-1])}")
+    if code not in _STRUCT_TO_NUMPY:
+        return None
+    dtype = np.dtype(order + _STRUCT_TO_NUMPY[code])
+    # native "@"/no-prefix formats may have a different size (e.g. "L" is 8 bytes on LP64)
+    return dtype if struct.calcsize(fmt) == dtype.itemsize else None
+
+
+def _column_to_numpy(values, dtype):
+    """Vectorized equivalent of ``_pack_value`` for a whole column."""
+    series = pd.Series(values)
+    if dtype.kind == "S":
+        n = dtype.itemsize
+        encoded = [b"" if pd.isna(v) else str(v).encode("utf-8")[:n] for v in series]
+        return np.array(encoded, dtype=dtype)
+    if dtype.kind == "b":
+        return np.array([False if pd.isna(v) else bool(v) for v in series], dtype=dtype)
+    numbers = pd.to_numeric(series, errors="raise").to_numpy(dtype="float64", na_value=np.nan)
+    if dtype.kind in "ui":
+        numbers = np.trunc(np.where(np.isnan(numbers), 0.0, numbers))
+        info = np.iinfo(dtype)
+        if numbers.size and (numbers.min() < info.min or numbers.max() > info.max):
+            raise struct.error(f"value out of range for {dtype}")
+        return numbers.astype(dtype)
+    finite = np.isfinite(numbers)
+    if np.any(np.abs(numbers[finite]) > np.finfo(dtype).max):
+        raise OverflowError(f"float too large to pack with {dtype}")
+    # canonical NaN like _pack_value (logger NaNs such as 0xFFFFFFFF keep their payload otherwise)
+    numbers = np.where(np.isnan(numbers), np.nan, numbers)
+    return numbers.astype(dtype)
+
+
+def _pack_records(pyformats, columns):
+    """Pack equally long columns as consecutive fixed-size records.
+
+    Returns the bytes of all records (field order = ``pyformats``) or None if a
+    format has no numpy equivalent; callers then fall back to ``_pack_value``.
+    """
+    dtypes = [_numpy_dtype_for_struct(fmt) for fmt in pyformats]
+    if any(dtype is None for dtype in dtypes):
+        return None
+    nrows = len(columns[0]) if columns else 0
+    records = np.empty(nrows, dtype=[(f"f{i}", dtype) for i, dtype in enumerate(dtypes)])
+    for i, (dtype, values) in enumerate(zip(dtypes, columns, strict=True)):
+        records[f"f{i}"] = _column_to_numpy(values, dtype)
+    return records.tobytes()
 
 
 def _pack_value(fmt, value):

@@ -248,12 +248,14 @@ class TestCampbellScientificIO(unittest.TestCase):
             expected["air_temp (degC)"].round(6),
             check_names=False,
             check_freq=False,
+            check_index_type=False,  # TOB3 reader returns exact ns timestamps
         )
         pd.testing.assert_series_equal(
             numeric["co2_flux (umol m-2 s-1)"].round(6),
             expected["co2_flux (umol m-2 s-1)"].round(6),
             check_names=False,
             check_freq=False,
+            check_index_type=False,  # TOB3 reader returns exact ns timestamps
         )
 
     def test_read_with_requested_columns_logs_missing_and_preserves_requested(self):
@@ -648,6 +650,7 @@ class TestCampbellScientificIO(unittest.TestCase):
                 "serial-meta",
                 "os-meta",
                 "program-meta",
+                "sig-meta",
                 "table-meta",
             ],
             ["TIMESTAMP", "RECORD", "air_temp"],
@@ -664,7 +667,7 @@ class TestCampbellScientificIO(unittest.TestCase):
         self.assertIn('"serial-meta"', header)
         self.assertIn('"os-meta"', header)
         self.assertIn('"program-meta"', header)
-        self.assertIn('"table-meta"', header)
+        self.assertIn('"sig-meta","table-meta"', header)
 
         raw_bytes = meta_file.read_bytes()
         self.assertTrue(raw_bytes.startswith(b'"TOA5"'))

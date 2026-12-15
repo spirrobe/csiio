@@ -163,10 +163,13 @@ csiio is designed to work with the common Campbell Scientific formats where for 
 | Format | Description | Pro | Con |
 | --- | --- | --- | --- |
 | TOA5 | ASCII file | Human-readable | file size
-| TOACI1 | TOA5 with shorter header | Human-readable | file size
+| TOACI1 | ASCII with a short header: `"TOACI1",station,table` and field names (no units/processing) | Human-readable | file size, no units
 | TOB1 | Binary file with one timestamp per line | File size small | binary
 | TOB3 | Binary file with 4 header lines with record frames to ensure integrity; native format of CSI loggers | Integrity | binary and complex |
 | CSIXML | XML-based format | More descriptive | tree-structure not that useful for many data-related tasks
+
+TOACI1's `TMSTAMP` and `RECNBR` fields are read as the `TIMESTAMP` index and
+the `RECORD (RN)` column, respectively. Their record numbers are preserved in conversions.
 
 ## Main Use Cases
 
@@ -215,6 +218,7 @@ Outcome:
 - `read_csi_files(...)` returns per-file metadata alongside the DataFrame.
 - `CSIDataFile.meta` stores normalized metadata for the combined in-memory DataFrame.
 - `CSIDataFile.file_meta` stores per-file metadata as a dictionary keyed by filename.
+- After `write()`, `CSIDataFile.meta[0][0]` names the format that was written; writers still use the source format to decide which metadata (units, processing, binary field types) applies to the target format.
 
 ## 2) Read Metadata Only
 

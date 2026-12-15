@@ -6,6 +6,33 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+### Changed (breaking)
+- TOA5 header now has the standard 8 fields `"TOA5",station,logger,serial,os,program,signature,table`
+  (the signature was missing, so csiio-written TOA5 files had the table in the signature slot when read back).
+- TOACI1 is written per spec: `"TOACI1",station,table` and field names only; the extra units row made
+  read-back produce an additional string row.
+- TOACI1 reads normalize the standard `TMSTAMP`/`RECNBR` fields to `TIMESTAMP` and `RECORD (RN)`,
+  preserving record numbers when converting to another format.
+- Normalized meta header is always `[type, station, logger, serial, os, program, signature, table]`
+  (TOB2/TOB3 creation time moved to the per-file `created` entry, table taken from the TOB3 table row).
+
+### Fixed
+- Writers resolve header values explicit argument > source meta > format default; defaults no longer
+  override the source logger, serial, OS, program, signature and table.
+- Program name no longer gets a second `CPU:` prefix.
+- Units containing parentheses (e.g. `mV / (W / m2)`) are split correctly from the name.
+- Processing row (TOA5, TOB1, TOB3, CSIXML) is taken from the source meta by field name instead of position
+  (CSIXML was shifted by the TIMESTAMP/RECORD/SECONDS/NANOSECONDS columns) and is written to TOA5.
+- TOA5 TIMESTAMP unit is `TS`.
+- `CSIDataFile.write` no longer crashes writing TOB1 from ASCII-sourced meta; TOB1 field types are reused
+  from a TOB1 source per field and otherwise inferred, independent of earlier `write()` calls.
+- TOB3 reader and writers use integer-nanosecond timestamp arithmetic (no float jitter at split-window edges);
+  the TOB3 reader returns `datetime64[ns]`.
+
+### Performance
+- TOB1 and TOB3 binary writers pack records with numpy structured arrays (~190x faster), byte-identical output;
+  NaN is written as the canonical `0x7FC00000`.
+
 ## [0.4.0] - 2026-08-27
 
 ### Changed

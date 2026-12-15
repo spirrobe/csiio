@@ -96,7 +96,7 @@ def convert_csi_file(
     line_terminator = line_terminator if line_terminator is not None else os.linesep
     if isinstance(input_file, list | tuple):
         _resolve_parallel_workers(len(input_file), max_workers=max_workers)
-        os.makedirs(output_file, exist_ok=True)
+
         outputs = []
         for one_input in input_file:
             basename = os.path.basename(one_input)
@@ -111,7 +111,7 @@ def convert_csi_file(
                 else:
                     outfolder, outfile = os.path.split(output_file)
                     outfile = f"{outfolder}/{output_format}_{outfile}{ext}"
-
+            os.makedirs(os.path.dirname(outfile), exist_ok=True)
             if not quiet:
                 if split_window is not None:
                     _emit(

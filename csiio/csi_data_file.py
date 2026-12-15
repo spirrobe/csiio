@@ -1,3 +1,4 @@
+import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,7 +87,7 @@ class CSIDataFile:
         ]
         process = ["", ""] + ["Smp"] * (len(names) - 2)
         return [
-            [filetype, "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"],
+            [filetype, "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"],
             names,
             units,
             process,
@@ -176,11 +177,8 @@ class CSIDataFile:
                     "CSIDataFile.write requires DataFrame data. Call read() or initialize with dataframe."
                 )
             if self.meta is None or not self.meta:
-                self.meta = self._meta_from_dataframe(self.data, output_format)
-            else:
-                if self.meta and len(self.meta) > 0 and len(self.meta[0]) > 0:
-                    self.meta[0][0] = output_format
-            return convert_csi_file(
+                self.meta = self._meta_from_dataframe(self.data)
+            written = convert_csi_file(
                 self.data,
                 output_file,
                 output_format,
@@ -188,22 +186,21 @@ class CSIDataFile:
                 split_window=split_window,
                 max_workers=max_workers,
                 exists_action=exists_action,
-                meta=self.meta,
+                meta=self._source_meta(),
                 closed=closed,
                 label=label,
                 line_terminator=line_terminator,
                 columns=columns if columns is not None else self.data.columns,
             )
+            self.meta[0][0] = output_format
+            return written
 
         if not self.paths:
             raise ValueError(
                 "No input path or data configured. Set CSIDataFile.paths or pass data during initialization."
             )
 
-        if self.meta and self.meta and len(self.meta) > 0 and len(self.meta[0]) > 0:
-            self.meta[0][0] = output_format
-
-        return convert_csi_file(
+        written = convert_csi_file(
             self.paths if len(self.paths) > 1 else self.paths[0],
             output_file,
             output_format,
@@ -221,3 +218,16 @@ class CSIDataFile:
             if self.data is not None
             else None,
         )
+        if self.meta and self.meta[0]:
+            self.meta[0][0] = output_format
+        return written
+
+    def _source_meta(self):
+        """Copy of meta with the filetype the data was read from (not a previous write target)."""
+        meta = copy.deepcopy(self.meta)
+        filetypes = (
+            {m.get("filetype") for m in self.file_meta.values()} if self.file_meta else set()
+        )
+        if meta and meta[0] and len(filetypes) == 1:
+            meta[0][0] = filetypes.pop()
+        return meta

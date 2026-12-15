@@ -4,6 +4,7 @@ import struct
 from concurrent.futures import ThreadPoolExecutor
 from xml.sax.saxutils import escape
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -12,20 +13,23 @@ except ImportError:
     tqdm = None
 
 from ._helpers import (
+    _HEADER_FIELD_INDEX,
     BASEDATE,
     _emit,
     _ensure_datetime_index,
     _infer_struct_format,
     _iter_split_chunks,
+    _pack_records,
     _pack_value,
     _prepare_export_dataframe,
     _prepare_output_for_existing,
-    _resolve_meta_header_value,
-    _resolve_meta_process_values,
+    _resolve_meta_field_values,
+    _resolve_meta_header,
     _resolve_parallel_workers,
     _resolve_split_group_freq,
     _split_name_and_unit,
     _timestamped_output_path,
+    _with_cpu_prefix,
     meta2binary_csiformats,
     read_csi_formats,
 )
@@ -41,17 +45,20 @@ def _empty_quoted_fields(count):
     return ",".join('""' for _ in range(count))
 
 
-def _compose_ascii_header(
-    filetype, station, logger, serial, osversion, program, table, names, units
-):
-    header = [
-        _quoted_fields([filetype, station, logger, serial, osversion, program, table]),
+def _compose_ascii_header(filetype, hdr, names, units, process):
+    """TOA5: 8-field environment line, names, units, processing.
+    TOACI1: ``"TOACI1",station,table`` and names only (no units/processing rows)."""
+    if filetype == "TOACI1":
+        return [
+            _quoted_fields([filetype, hdr["station"], hdr["table"]]),
+            _quoted_fields(names),
+        ]
+    return [
+        _quoted_fields([filetype] + [hdr[field] for field in _HEADER_FIELD_INDEX]),
         _quoted_fields(names),
         _quoted_fields(units),
+        _quoted_fields(process),
     ]
-    if filetype == "TOA5":
-        header.append(_empty_quoted_fields(len(names)))
-    return header
 
 
 def _write_csi_file(
@@ -61,6 +68,9 @@ def _write_csi_file(
         _emit(f"Writing {output_format} file: {output_file}")
         _emit(f"  Records: {len(dataframe)}", quiet=quiet)
         _emit(f"  Payload columns: {', '.join(dataframe.columns)}", quiet=quiet)
+    outfolder = os.path.dirname(output_file)
+    if outfolder:
+        os.makedirs(outfolder, exist_ok=True)
     if output_format in ["TOA5", "TOACI1", "CSV"]:
         write_csi_ascii(
             output_file,
@@ -138,6 +148,7 @@ def write_csi_files(
             meta=meta,
             line_terminator=line_terminator,
             quiet=quiet,
+            columns=columns,
         )
 
     dataframe = _ensure_datetime_index(dataframe).sort_index()
@@ -200,12 +211,12 @@ def write_csi_ascii(
     outfile,
     dataframe,
     filetype="TOA5",
-    station="converted",
-    logger="converted",
-    serial="converted",
-    osversion="converted",
-    program="converted",
-    table="converted",
+    station=None,
+    logger=None,
+    serial=None,
+    osversion=None,
+    program=None,
+    table=None,
     meta=None,
     line_terminator=None,
     quiet=True,
@@ -217,12 +228,19 @@ def write_csi_ascii(
 
     export_df = _prepare_export_dataframe(dataframe)
 
-    station = _resolve_meta_header_value(meta, 0, 1, station)
-    logger = _resolve_meta_header_value(meta, 0, 2, logger)
-    serial = _resolve_meta_header_value(meta, 0, 3, serial)
-    osversion = _resolve_meta_header_value(meta, 0, 4, osversion)
-    program = _resolve_meta_header_value(meta, 0, 5, program)
-    table = _resolve_meta_header_value(meta, 0, 6, table)
+    hdr = _resolve_meta_header(
+        meta,
+        dict.fromkeys(
+            ("station", "logger", "serial", "osversion", "program", "signature", "table"),
+            "converted",
+        ),
+        station=station,
+        logger=logger,
+        serial=serial,
+        osversion=osversion,
+        program=program,
+        table=table,
+    )
 
     if columns is not None:
         raw_names = ["TIMESTAMP"] + [col for col in export_df.columns if col in columns]
@@ -230,17 +248,16 @@ def write_csi_ascii(
     else:
         raw_names = ["TIMESTAMP"] + list(export_df.columns)
     names, units = zip(*[_split_name_and_unit(col) for col in raw_names], strict=False)
-    header = _compose_ascii_header(
-        filetype,
-        station,
-        logger,
-        serial,
-        osversion,
-        program,
-        table,
-        names,
-        units,
-    )
+    names, units = list(names), list(units)
+    units[0] = units[0] or "TS"
+    # loggers leave the processing of TIMESTAMP and RECORD empty
+    process = [
+        "" if name in ("TIMESTAMP", "RECORD") else value
+        for name, value in zip(
+            names, _resolve_meta_field_values(meta, 3, names, "Smp"), strict=True
+        )
+    ]
+    header = _compose_ascii_header(filetype, hdr, names, units, process)
 
     kwargs = {
         "index": True,
@@ -300,7 +317,11 @@ def write_csi_csixml(
     export_df = _prepare_export_dataframe(dataframe, columns=columns)
     payload_cols = [c for c in export_df.columns if c != "RECORD (RN)"]
     split_names = [_split_name_and_unit(col) for col in payload_cols]
-    process_values = _resolve_meta_process_values(meta, process, len(payload_cols))
+    process_values = (
+        _resolve_meta_field_values(meta, 3, [name for name, _ in split_names], process)
+        if process == "Smp"
+        else [process] * len(payload_cols)
+    )
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -352,15 +373,28 @@ def write_csi_csixml(
         fobj.write(line_terminator.join(lines) + line_terminator)
 
 
+_TOB1_HEADER_DEFAULTS = {
+    "station": "converted",
+    "logger": "CR1000X",
+    "serial": "0",
+    "osversion": "CR1000X.Std",
+    "program": "converted",
+    "signature": "0",
+    "table": "table",
+}
+
+_TOB3_HEADER_DEFAULTS = {**_TOB1_HEADER_DEFAULTS, "logger": "CR3000", "osversion": "CR3000.Std"}
+
+
 def write_csi_tob1(
     outfile,
     dataframe,
-    station="converted",
-    logger="CR1000X",
-    serial="0",
-    osversion="CR1000X.Std",
-    program="converted",
-    table="table",
+    station=None,
+    logger=None,
+    serial=None,
+    osversion=None,
+    program=None,
+    table=None,
     meta=None,
     line_terminator=None,
     columns=None,
@@ -368,32 +402,53 @@ def write_csi_tob1(
 ):
     export_df = _prepare_export_dataframe(dataframe, columns=columns).sort_index()
     line_terminator = line_terminator if line_terminator is not None else os.linesep
-    station = _resolve_meta_header_value(meta, 0, 1, station)
-    logger = _resolve_meta_header_value(meta, 0, 2, logger)
-    serial = _resolve_meta_header_value(meta, 0, 3, serial)
-    osversion = _resolve_meta_header_value(meta, 0, 4, osversion)
-    program = _resolve_meta_header_value(meta, 0, 5, program)
-    table = _resolve_meta_header_value(meta, 0, 6, table)
+    hdr = _resolve_meta_header(
+        meta,
+        _TOB1_HEADER_DEFAULTS,
+        station=station,
+        logger=logger,
+        serial=serial,
+        osversion=osversion,
+        program=program,
+        table=table,
+    )
     basefields = ["ULONG", "ULONG", "ULONG"]
     payload_cols = [c for c in export_df.columns if c != "RECORD (RN)"]
     payload_names_units = [_split_name_and_unit(c) for c in payload_cols]
     payload_names = [name for name, _ in payload_names_units]
     payload_units = [unit for _, unit in payload_names_units]
     #  this first branch only works for the binary TOB1/TOB3
-    payload_formats = (
-        meta2binary_csiformats(meta, columns=payload_names)
-        if meta and meta[0][0] == "TOB1"
-        else {c: _infer_struct_format(export_df[c], tob3=False) for c in payload_cols}
+    # field types from a TOB1 source are kept; anything else is inferred from the data
+    meta_formats = (
+        (meta2binary_csiformats(meta, columns=payload_names) or {})
+        if meta and meta[0] and meta[0][0] == "TOB1"
+        else {}
     )
+    payload_formats = {
+        col: meta_formats.get(name) or _infer_struct_format(export_df[col], tob3=False)
+        for col, name in zip(payload_cols, payload_names, strict=True)
+    }
     pyformats = read_csi_formats(basefields + list(payload_formats.values()))
 
+    payload_process = _resolve_meta_field_values(meta, 3, payload_names, "Smp")
     header = [
-        _quoted_fields(["TOB1", station, logger, serial, osversion, f"CPU:{program}", "0", table]),
+        _quoted_fields(
+            [
+                "TOB1",
+                hdr["station"],
+                hdr["logger"],
+                hdr["serial"],
+                hdr["osversion"],
+                _with_cpu_prefix(hdr["program"]),
+                hdr["signature"],
+                hdr["table"],
+            ]
+        ),
         _quoted_fields(["SECONDS", "NANOSECONDS", "RECORD"] + payload_names),
         _quoted_fields(["SECONDS", "NANOSECONDS", "RN"] + payload_units),
         _empty_quoted_fields(len(["SECONDS", "NANOSECONDS", "RECORD"]))
         + ("," if payload_names else "")
-        + _quoted_fields(["Smp" for _ in payload_names]),
+        + _quoted_fields(payload_process),
         _quoted_fields(basefields + list(payload_formats.values())),
     ]
     if not quiet:
@@ -404,28 +459,32 @@ def write_csi_tob1(
     with open(outfile, "wb") as fobj:
         fobj.write((line_terminator.join(header) + line_terminator).encode("utf-8"))
 
-        basedate_ts = pd.Timestamp(BASEDATE)
-        for ts, row in export_df.iterrows():
-            delta = ts - basedate_ts
-            total_ns = int(delta.total_seconds() * 1_000_000_000)
-            seconds = total_ns // 1_000_000_000
-            nanoseconds = total_ns % 1_000_000_000
-            record = int(row["RECORD (RN)"])
+        basedate_ns = pd.Timestamp(BASEDATE).as_unit("ns").value
+        total_ns = pd.DatetimeIndex(export_df.index).as_unit("ns").asi8 - basedate_ns
+        seconds, nanoseconds = np.divmod(total_ns, 1_000_000_000)
+        columns = [seconds, nanoseconds, export_df["RECORD (RN)"]] + [
+            export_df[c] for c in payload_cols
+        ]
+        packed = _pack_records(pyformats, columns)
+        if packed is not None:
+            fobj.write(packed)
+            return
 
-            values = [seconds, nanoseconds, record] + [row[c] for c in payload_cols]
-            for fmt, value in zip(pyformats, values, strict=False):
+        for rowno in range(len(export_df)):
+            for fmt, values in zip(pyformats, columns, strict=False):
+                value = values.iloc[rowno] if hasattr(values, "iloc") else values[rowno]
                 fobj.write(_pack_value(fmt, value))
 
 
 def write_csi_tob3(
     outfile,
     dataframe,
-    station="converted",
-    logger="CR3000",
-    serial="0",
-    osversion="CR3000.Std",
-    program="converted",
-    table="table",
+    station=None,
+    logger=None,
+    serial=None,
+    osversion=None,
+    program=None,
+    table=None,
     meta=None,
     line_terminator=None,
     quiet=True,
@@ -434,12 +493,17 @@ def write_csi_tob3(
     export_df = _prepare_export_dataframe(dataframe, columns=columns).sort_index()
     line_terminator = line_terminator if line_terminator is not None else os.linesep
 
-    station = _resolve_meta_header_value(meta, 0, 1, station)
-    logger = _resolve_meta_header_value(meta, 0, 2, logger)
-    serial = _resolve_meta_header_value(meta, 0, 3, serial)
-    osversion = _resolve_meta_header_value(meta, 0, 4, osversion)
-    program = _resolve_meta_header_value(meta, 0, 5, program)
-    table = _resolve_meta_header_value(meta, 0, 6, table)
+    hdr = _resolve_meta_header(
+        meta,
+        _TOB3_HEADER_DEFAULTS,
+        station=station,
+        logger=logger,
+        serial=serial,
+        osversion=osversion,
+        program=program,
+        table=table,
+    )
+    table = hdr["table"]
 
     payload_cols = [c for c in export_df.columns if c != "RECORD (RN)"]
     payload_names_units = [_split_name_and_unit(c) for c in payload_cols]
@@ -462,7 +526,18 @@ def write_csi_tob3(
     validation = 60288
 
     header = [
-        _quoted_fields(["TOB3", station, logger, serial, osversion, f"CPU:{program}", "0", table]),
+        _quoted_fields(
+            [
+                "TOB3",
+                hdr["station"],
+                hdr["logger"],
+                hdr["serial"],
+                hdr["osversion"],
+                _with_cpu_prefix(hdr["program"]),
+                hdr["signature"],
+                pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ]
+        ),
         _quoted_fields(
             [
                 table,
@@ -478,7 +553,7 @@ def write_csi_tob3(
         ),
         _quoted_fields(payload_names),
         _quoted_fields(payload_units),
-        _quoted_fields(["Smp" for _ in payload_names]),
+        _quoted_fields(_resolve_meta_field_values(meta, 3, payload_names, "Smp")),
         _quoted_fields(payload_formats),
     ]
     if not quiet:
@@ -490,15 +565,25 @@ def write_csi_tob3(
     with open(outfile, "wb") as fobj:
         fobj.write((line_terminator.join(header) + line_terminator).encode("utf-8"))
 
-        basedate_ts = pd.Timestamp(BASEDATE)
-        for ts, row in export_df.iterrows():
-            delta = ts - basedate_ts
-            total_us = int(delta.total_seconds() * 1_000_000)
-            seconds = total_us // 1_000_000
-            subsec = total_us % 1_000_000
-            record = int(row["RECORD (RN)"])
+        basedate_ns = pd.Timestamp(BASEDATE).as_unit("ns").value
+        total_ns = pd.DatetimeIndex(export_df.index).as_unit("ns").asi8 - basedate_ns
+        seconds, subsec = np.divmod(total_ns // 1_000, 1_000_000)
+        nrows = len(export_df)
+        # one record per frame: frame header, payload, frame footer
+        frame_formats = [hdrformat] * 3 + list(pyformats) + ["H", "H"]
+        frame_columns = (
+            [seconds, subsec, export_df["RECORD (RN)"]]
+            + [export_df[c] for c in payload_cols]
+            + [np.zeros(nrows, dtype="int64"), np.full(nrows, validation, dtype="int64")]
+        )
+        packed = _pack_records(frame_formats, frame_columns)
+        if packed is not None:
+            fobj.write(packed)
+            return
 
-            fobj.write(struct.pack(fhdr, seconds, subsec, record))
+        for rowno in range(nrows):
+            record = int(export_df["RECORD (RN)"].iloc[rowno])
+            fobj.write(struct.pack(fhdr, int(seconds[rowno]), int(subsec[rowno]), record))
             for fmt, col in zip(pyformats, payload_cols, strict=False):
-                fobj.write(_pack_value(fmt, row[col]))
+                fobj.write(_pack_value(fmt, export_df[col].iloc[rowno]))
             fobj.write(struct.pack(ffoot, 0, validation))

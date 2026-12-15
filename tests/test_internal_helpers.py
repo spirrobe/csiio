@@ -103,11 +103,10 @@ def test_iter_split_chunks_respects_closed_and_label():
     ]
 
 
-def test_resolve_meta_process_values_extend_and_fallback():
-    meta = [[], [], [], ["", "Avg"]]
-    vals = rcf._resolve_meta_process_values(meta, "Smp", 4)
-    assert vals == ["Smp", "Avg", "Smp", "Smp"]
-    assert rcf._resolve_meta_process_values(meta, "Raw", 2) == ["Raw", "Raw"]
+def test_resolve_meta_field_values_by_name():
+    meta = [[], ["TIMESTAMP", "RECORD", "a", "b"], [], ["", "", "Avg", ""]]
+    assert rcf._resolve_meta_field_values(meta, 3, ["b", "a", "c"], "Smp") == ["Smp", "Avg", "Smp"]
+    assert rcf._resolve_meta_field_values(None, 3, ["a"], "Smp") == ["Smp"]
 
 
 def test_infer_struct_format_and_pack_value_branches():

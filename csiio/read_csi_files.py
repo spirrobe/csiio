@@ -142,6 +142,20 @@ def _data_to_dataframe(data, meta, filetype, sortindex=True):
     return dataframe
 
 
+def _toaci1_fields(names):
+    names = list(names)
+    if names and names[0].upper() == "TMSTAMP":
+        names[0] = "TIMESTAMP"
+    if len(names) > 1 and names[1].upper() == "RECNBR":
+        names[1] = "RECORD"
+    units = [""] * len(names)
+    if names and names[0] == "TIMESTAMP":
+        units[0] = "TS"
+    if len(names) > 1 and names[1] == "RECORD":
+        units[1] = "RN"
+    return names, units
+
+
 def _meta_rows_to_dict(meta_rows):
     filetype = meta_rows[0][0] if meta_rows and meta_rows[0] else "unknown"
     name_row = 2 if filetype == "TOB3" else 1
@@ -154,6 +168,9 @@ def _meta_rows_to_dict(meta_rows):
     process = list(meta_rows[process_row]) if len(meta_rows) > process_row else []
     types = list(meta_rows[type_row]) if len(meta_rows) > type_row else []
 
+    if filetype == "TOACI1":
+        names, units = _toaci1_fields(names)
+
     fields = []
     for idx, name in enumerate(names):
         fields.append(
@@ -165,17 +182,23 @@ def _meta_rows_to_dict(meta_rows):
             }
         )
 
-    return {
-        "filetype": filetype,
-        "header": list(meta_rows[0]) if meta_rows else [],
-        "fields": fields,
-    }
+    header = list(meta_rows[0]) if meta_rows else []
+    result = {"filetype": filetype, "header": header, "fields": fields}
+    if filetype in ("TOB2", "TOB3") and len(meta_rows) > 1 and meta_rows[1]:
+        # TOB2/TOB3 row 0 ends with the file creation time; the table name is in row 1.
+        # Normalize to the TOA5/TOB1 layout [..., program, signature, table].
+        result["created"] = header[7] if len(header) > 7 else ""
+        result["header"] = header[:7] + [""] * (7 - len(header[:7])) + [meta_rows[1][0]]
+    elif filetype == "TOACI1" and len(header) == 3:
+        # TOACI1 environment line is only [type, station, table].
+        result["header"] = [header[0], header[1]] + [""] * 5 + [header[2]]
+    return result
 
 
 def _normalized_meta_from_file_meta(file_meta):
     if not file_meta:
         return [
-            ["TOA5", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"],
+            ["TOA5", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"],
             ["TIMESTAMP", "RECORD"],
             ["TS", "RN"],
             ["", ""],
@@ -581,6 +604,8 @@ def read_csi_toa5(file_obj, meta, guesstype=False):
     # Build DataFrame from column-oriented data
     names = meta[1]
     units = meta[2] if len(meta) > 2 else [""] * len(names)
+    if meta[0][0] == "TOACI1":
+        names, units = _toaci1_fields(names)
     cols = [i + f" ({j})" if j else i for i, j in zip(names, units, strict=False)]
 
     dataframe = pd.DataFrame({col: values for col, values in zip(cols, data, strict=False)})
@@ -711,7 +736,6 @@ def read_csi_tob3(
         _emit("warning, multiplier may not be correctly parsed and is set to 1", level="warning")
         multiplier = 1
 
-    subrec_step = frameresolution / multiplier
     scale = frametimeresolution[3:].rstrip("sec")
 
     nscale = int(scale[:-1])
@@ -724,7 +748,9 @@ def read_csi_tob3(
             scalefac = 1
     else:
         scalefac = 1
-    subrec_scale = nscale / scalefac
+    # integer nanoseconds avoid float jitter (e.g. .149999976 s) in timestamps
+    subrec_step_ns = round(frameresolution * 1_000_000_000 / multiplier)
+    subrec_scale_ns = round(nscale * 1_000_000_000 / scalefac)
 
     subrecsizes = sum(struct.Struct(fmt).size for fmt in pyformat)
 
@@ -797,7 +823,9 @@ def read_csi_tob3(
                             rec.extend(temprec)
                             recordnumber.extend(range(rechdr[-1][2], rechdr[-1][2] + n_minor_rec))
                             seconds.extend(
-                                rechdr[-1][0] + (i * subrec_step + subrec_scale * rechdr[-1][1])
+                                rechdr[-1][0] * 1_000_000_000
+                                + i * subrec_step_ns
+                                + subrec_scale_ns * rechdr[-1][1]
                                 for i in range(n_minor_rec)
                             )
                             file_obj.seek(outpos + ffootsize)
@@ -830,11 +858,13 @@ def read_csi_tob3(
                     rec.append(temprec)
                 recordnumber.extend(range(rechdr[-1][2], rechdr[-1][2] + n_rec_frame))
                 seconds.extend(
-                    rechdr[-1][0] + (i * subrec_step + subrec_scale * rechdr[-1][1])
+                    rechdr[-1][0] * 1_000_000_000
+                    + i * subrec_step_ns
+                    + subrec_scale_ns * rechdr[-1][1]
                     for i in range(n_rec_frame)
                 )
                 file_obj.seek(outpos + ffootsize)
-    timestamp = [read_csi_convert_tob3_daterec(s) for s in seconds]
+    timestamp = pd.to_timedelta(pd.array(seconds, dtype="int64"), unit="ns") + BASEDATE
 
     if not rec:
         return pd.DataFrame()
